@@ -2,10 +2,13 @@ package factory
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
@@ -439,6 +442,64 @@ func TestTokenRefresherHttpClient(t *testing.T) {
 	assert.NotContains(t, logOutput, "< HTTP")
 }
 
+func TestOAuthAppHttpClientDoesNotLogCredentials(t *testing.T) {
+	config.NewIsolatedTestConfig(t, "")
+	t.Setenv("GH_DEBUG", "api")
+	t.Setenv("GH_TOKEN", "gho_unrelated_user")
+
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	originalStderr := os.Stderr
+	os.Stderr = writer
+	t.Cleanup(func() {
+		os.Stderr = originalStderr
+		reader.Close()
+		writer.Close()
+	})
+	receivedHeaders := make(chan http.Header, 2)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHeaders <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Test-Secret", "response-secret")
+		w.WriteHeader(http.StatusInternalServerError)
+		if _, err := io.WriteString(w, `{"message":"gho_sensitive_token app-secret response-secret"}`); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}))
+	defer ts.Close()
+
+	client, err := oauthAppHttpClientFunc("v1.2.3", "test-agent", &telemetry.NoOpService{})()
+	require.NoError(t, err)
+	for _, withAppAuth := range []bool{false, true} {
+		req, err := http.NewRequest(http.MethodDelete, ts.URL,
+			strings.NewReader(`{"access_token":"gho_sensitive_token"}`))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		if withAppAuth {
+			req.SetBasicAuth("app-client", "app-secret")
+		}
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, res.Body)
+		require.NoError(t, err)
+		require.NoError(t, res.Body.Close())
+		require.Equal(t, http.StatusInternalServerError, res.StatusCode)
+		headers := <-receivedHeaders
+		if withAppAuth {
+			require.Equal(t, req.Header.Get("Authorization"), headers.Get("Authorization"))
+		} else {
+			require.Empty(t, headers.Get("Authorization"))
+		}
+		require.Equal(t, "GitHub CLI v1.2.3 Agent/test-agent", headers.Get("User-Agent"))
+		require.Equal(t, "2022-11-28", headers.Get("X-GitHub-Api-Version"))
+	}
+	require.NoError(t, writer.Close())
+	os.Stderr = originalStderr
+	logged, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Empty(t, string(logged))
+}
+
 func TestNewGitClient(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -483,12 +544,17 @@ func defaultConfig() *ghmock.ConfigMock {
 	return cfg
 }
 
-// recordingAuthConfig is a gh.AuthConfig that records SetTokenRefresher calls. It embeds the interface so it satisfies
-// gh.AuthConfig without implementing every method; only SetTokenRefresher is exercised by these tests.
+// recordingAuthConfig is a gh.AuthConfig that records SetTokenRefresher and SetErrOut calls. It embeds the interface
+// so it satisfies gh.AuthConfig without implementing every method; only those two are exercised by these tests.
 type recordingAuthConfig struct {
 	gh.AuthConfig
 	setCalls      int
 	lastRefresher gh.TokenRefresher
+	errOut        io.Writer
+}
+
+func (r *recordingAuthConfig) SetErrOut(w io.Writer) {
+	r.errOut = w
 }
 
 func (r *recordingAuthConfig) SetTokenRefresher(refresher gh.TokenRefresher) {
@@ -506,13 +572,14 @@ func TestConfigWithTokenRefresher(t *testing.T) {
 			return &http.Client{}, nil
 		}
 
-		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc)
+		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc, io.Discard)
 
 		got, err := wrapped()
 		require.NoError(t, err)
 		require.Same(t, cfg, got)
 		require.Equal(t, 1, authCfg.setCalls)
 		require.NotNil(t, authCfg.lastRefresher)
+		require.Equal(t, io.Discard, authCfg.errOut)
 
 		// A second resolution reuses the already-injected refresher rather than building another.
 		_, err = wrapped()
@@ -526,7 +593,7 @@ func TestConfigWithTokenRefresher(t *testing.T) {
 		cfg := &ghmock.ConfigMock{AuthenticationFunc: func() gh.AuthConfig { return authCfg }}
 		plainClientFunc := func() (*http.Client, error) { return nil, errors.New("no client") }
 
-		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc)
+		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc, io.Discard)
 
 		got, err := wrapped()
 		require.NoError(t, err)
@@ -541,7 +608,7 @@ func TestConfigWithTokenRefresher(t *testing.T) {
 			return &http.Client{}, nil
 		}
 
-		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return nil, errors.New("config boom") }, plainClientFunc)
+		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return nil, errors.New("config boom") }, plainClientFunc, io.Discard)
 
 		_, err := wrapped()
 		require.EqualError(t, err, "config boom")

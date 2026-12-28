@@ -161,7 +161,10 @@ func (m *Manager) list(includeMetadata bool) ([]*Extension, error) {
 			continue
 		}
 		if f.IsDir() {
-			if _, err := os.Stat(filepath.Join(dir, f.Name(), manifestName)); err == nil {
+			// A Git extension's directory is a clone, so a manifest there comes from the extension's repository, not from gh.
+			_, manifestErr := os.Stat(filepath.Join(dir, f.Name(), manifestName))
+			_, gitErr := os.Stat(filepath.Join(dir, f.Name(), ".git"))
+			if manifestErr == nil && os.IsNotExist(gitErr) {
 				results = append(results, &Extension{
 					path:       filepath.Join(dir, f.Name(), f.Name()),
 					kind:       BinaryKind,
@@ -573,6 +576,16 @@ func (m *Manager) upgradeBinExtension(ext *Extension) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse URL %s: %w", ext.URL(), err)
 	}
+	installedDir := filepath.Dir(ext.Path())
+	targetDir := filepath.Join(m.installDir(), repo.RepoName())
+	installedInfo, err := os.Stat(installedDir)
+	if err != nil {
+		return fmt.Errorf("failed to stat extension directory %s: %w", installedDir, err)
+	}
+	targetInfo, err := os.Stat(targetDir)
+	if err != nil || !os.SameFile(installedInfo, targetInfo) {
+		return fmt.Errorf("manifest for extension %q names a different repository: %s", ext.Name(), ghrepo.FullName(repo))
+	}
 	return m.installBin(repo, "")
 }
 
@@ -615,8 +628,18 @@ var scriptTmpl string
 //go:embed ext_tmpls/buildScript.sh
 var buildScript []byte
 
-func (m *Manager) Create(name string, tmplType extensions.ExtTemplateType) error {
-	if _, err := m.gitClient.CommandOutput([]string{"init", "--quiet", name}); err != nil {
+func (m *Manager) Create(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
+	var createOpts extensions.CreateOptions
+	for _, opt := range opts {
+		opt(&createOpts)
+	}
+
+	initArgs := []string{"init", "--quiet"}
+	if createOpts.HashAlgorithm != "" {
+		initArgs = append(initArgs, "--object-format="+createOpts.HashAlgorithm)
+	}
+	initArgs = append(initArgs, name)
+	if _, err := m.gitClient.CommandOutput(initArgs); err != nil {
 		return err
 	}
 

@@ -4,6 +4,9 @@ This is a personal fork of [GitHub CLI](https://github.com/cli/cli) (`gh`). It a
 
 Everything else is the upstream `gh`. For general usage see the [original repository](https://github.com/cli/cli) and the [manual](https://cli.github.com/manual/).
 
+> [!IMPORTANT]
+> Starting with v2.108.0, `gh auth login` defaults to expiring tokens that GitHub CLI refreshes automatically; users experiencing authentication or Git credential problems can find solutions in the [public announcement](https://github.com/cli/cli/issues/15361).
+
 ## What this fork adds
 
 Upstream `gh` accepts an installation token (`ghs_...`) through `GH_TOKEN`, but such a token lives one hour and `gh` cannot create or renew it. This fork adds:

@@ -70,6 +70,7 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 	}
 
 	var tokenStdin bool
+	var noExpiring *bool
 
 	cmd := &cobra.Command{
 		Use:   "login",
@@ -113,17 +114,20 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 			prompting to create and upload a new key if one is not found. This can be skipped with
 			%[1]s--skip-ssh-key%[1]s flag.
 
-			Use %[1]s--expiring%[1]s to prefer expiring credentials that gh refreshes automatically.
+			By default, %[1]sgh%[1]s requests expiring credentials and refreshes them automatically.
+			Use %[1]s--no-expiring%[1]s to prefer a non-expiring token, or set the %[1]sexpiring_credentials%[1]s
+			configuration to %[1]sdisabled%[1]s. Pass %[1]s--no-expiring=false%[1]s to override that configuration.
 			This is a preference, not a guarantee: whether expiring tokens are issued depends on the
 			host and the OAuth app configuration. GitHub Enterprise Server requires version 3.23 or
 			later; earlier versions receive a non-expiring token instead. A host configured for them
-			may issue expiring tokens even without the flag.
-			Enable the %[1]sexpiring_credentials%[1]s configuration to prefer expiring credentials
-			without passing %[1]s--expiring%[1]s every time, and pass %[1]s--expiring=false%[1]s to request a
-			non-expiring token even when that configuration is enabled.
+			may issue expiring tokens even when not requested.
 			When using expiring credentials for git operations, git 2.46 or newer is recommended so
 			gh can mark the token as non-cacheable; with older git a credential caching helper may store
 			and reuse an expired token.
+
+			Expiring credentials are rotated on every refresh, so scripts and tools should not kill commands
+			that may refresh them, including git operations, after a short timeout; interrupting a refresh
+			can lose the credential and require logging in again.
 
 			For more information on OAuth scopes, see
 			<https://docs.github.com/en/developers/apps/building-oauth-apps/scopes-for-oauth-apps/>.
@@ -134,6 +138,9 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 
 			# Open a browser to authenticate and copy one-time OAuth code to clipboard
 			$ gh auth login --web --clipboard
+
+			# Authenticate without requesting an expiring token
+			$ gh auth login --no-expiring
 
 			# Authenticate against github.com by reading the token from a file
 			$ gh auth login --with-token < mytoken.txt
@@ -148,6 +155,9 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 			if opts.Telemetry != nil {
 				opts.Telemetry.SetSampleRate(ghtelemetry.SAMPLE_ALL)
 			}
+			if noExpiring != nil {
+				opts.Expiring = new(!*noExpiring)
+			}
 
 			if tokenStdin && opts.Web {
 				return cmdutil.FlagErrorf("specify only one of `--web` or `--with-token`")
@@ -155,14 +165,21 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 			if tokenStdin && len(opts.Scopes) > 0 {
 				return cmdutil.FlagErrorf("specify only one of `--scopes` or `--with-token`")
 			}
-			if tokenStdin && opts.Expiring != nil && *opts.Expiring {
-				return cmdutil.FlagErrorf("specify only one of `--expiring` or `--with-token`")
+			// A pasted token can never be expiring, so an explicit request for one contradicts --with-token.
+			if tokenStdin {
+				if expiring, _ := cmd.Flags().GetBool("expiring"); cmd.Flags().Changed("expiring") && expiring {
+					return cmdutil.FlagErrorf("specify only one of `--expiring` or `--with-token`")
+				}
+				if noExpiring != nil && !*noExpiring {
+					return cmdutil.FlagErrorf("specify only one of `--no-expiring=false` or `--with-token`")
+				}
 			}
 			if cmd.Flags().Changed("app-id") && (opts.AppID <= 0 || opts.InstallationID <= 0) {
 				return cmdutil.FlagErrorf("`--app-id` and `--installation-id` must be positive numbers")
 			}
-			if opts.AppID != 0 && (tokenStdin || opts.Web || len(opts.Scopes) > 0 || opts.Expiring != nil) {
-				return cmdutil.FlagErrorf("`--app-id` cannot be combined with `--with-token`, `--web`, `--scopes`, or `--expiring`")
+			// Installation tokens always expire and are always renewed, so a preference either way has no meaning.
+			if opts.AppID != 0 && (tokenStdin || opts.Web || len(opts.Scopes) > 0 || noExpiring != nil || cmd.Flags().Changed("expiring")) {
+				return cmdutil.FlagErrorf("`--app-id` cannot be combined with `--with-token`, `--web`, `--scopes`, `--no-expiring`, or `--expiring`")
 			}
 
 			if tokenStdin {
@@ -211,11 +228,13 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 
 	cmd.Flags().BoolVar(&opts.InsecureStorage, "insecure-storage", false, "Save authentication credentials in plain text instead of credential store")
 	cmd.Flags().BoolVar(&opts.SkipSSHKeyPrompt, "skip-ssh-key", false, "Skip generate/upload SSH key prompt")
-	cmdutil.NilBoolFlag(cmd, &opts.Expiring, "expiring", "", "Prefer expiring credentials that gh refreshes automatically, if the host supports them")
 	cmd.Flags().Int64Var(&opts.AppID, "app-id", 0, "The ID of the GitHub App to authenticate as")
 	cmd.Flags().Int64Var(&opts.InstallationID, "installation-id", 0, "The ID of the GitHub App installation to authenticate as")
 	cmd.Flags().StringVar(&opts.PrivateKeyFile, "private-key-file", "", "The path to the private key of the GitHub App")
 	cmd.MarkFlagsRequiredTogether("app-id", "installation-id", "private-key-file")
+	cmdutil.NilBoolFlag(cmd, &noExpiring, "no-expiring", "", "Do not request expiring credentials")
+	cmd.Flags().Bool("expiring", false, "Prefer expiring credentials that gh refreshes automatically, if the host supports them")
+	_ = cmd.Flags().MarkDeprecated("expiring", "expiring credentials are now the default; use `--no-expiring` to opt out")
 
 	return cmd
 }
@@ -287,14 +306,6 @@ func loginRun(opts *LoginOptions) error {
 		}
 		fmt.Fprintf(opts.IO.ErrOut, "%s Logged in as %s\n", cs.SuccessIcon(), cs.Bold(username))
 		return nil
-	}
-
-	// Nudge users towards expiring tokens unless they have already expressed a preference, either with the flag or
-	// the config. Enterprise Server hosts are skipped because they may not support expiring tokens.
-	if opts.IO.IsStderrTTY() && opts.Expiring == nil && !ghauth.IsEnterprise(hostname) && !shared.ShouldUseExpiring(cfg, nil, hostname) {
-		cs := opts.IO.ColorScheme()
-		fmt.Fprintf(opts.IO.ErrOut, "%s Did you know that expiring tokens can be requested with %s? Read more at %s\n",
-			cs.WarningIcon(), cs.Bold("--expiring"), "https://gh.io/gh-expiring-tokens")
 	}
 
 	helperConfig := opts.helperConfig

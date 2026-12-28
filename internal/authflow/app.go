@@ -1,6 +1,7 @@
 package authflow
 
 import (
+	"context"
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -95,9 +96,12 @@ func mintInstallationToken(httpClient *http.Client, hostname, refreshToken strin
 }
 
 // appRequest performs a REST request authenticated as the app itself and decodes the JSON response into data. The
-// transport only sets Authorization when it is absent, so the header set here wins.
+// transport only sets Authorization when it is absent, so the header set here wins. The request is bounded by a context
+// because api.Client uses only the transport of httpClient and drops its Timeout.
 func appRequest(httpClient *http.Client, hostname, jwt, method, path string, data any) error {
-	res, err := api.NewClientFromHTTP(httpClient).Request(hostname, method, path, nil,
+	ctx, cancel := context.WithTimeout(context.Background(), refreshExchangeTimeout)
+	defer cancel()
+	res, err := api.NewClientFromHTTP(httpClient).RequestWithContext(ctx, hostname, method, path, nil,
 		api.WithHeader("Authorization", "Bearer "+jwt))
 	if err != nil {
 		return err

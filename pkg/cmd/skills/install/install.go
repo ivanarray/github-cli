@@ -1,7 +1,8 @@
 package install
 
 import (
-	"encoding/base64"
+	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
@@ -19,7 +19,6 @@ import (
 	"github.com/cli/cli/v2/internal/ghinstance"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/prompter"
-	"github.com/cli/cli/v2/internal/safeurl"
 	"github.com/cli/cli/v2/internal/skills/discovery"
 	"github.com/cli/cli/v2/internal/skills/frontmatter"
 	"github.com/cli/cli/v2/internal/skills/installer"
@@ -280,40 +279,90 @@ func installRun(opts *InstallOptions) error {
 		return err
 	}
 
-	// Kick off the visibility fetch in parallel with the install work so
-	// the extra API roundtrip doesn't add latency on the critical path.
-	// The result is consumed when the telemetry event is emitted below.
-	// Capture repo fields now to avoid a data race if opts.repo is
-	// swapped during an upstream redirect.
-	type visResult struct {
-		vis discovery.RepoVisibility
-		err error
-	}
-	visCh := make(chan visResult, 1)
-	visOwner := opts.repo.RepoOwner()
-	visRepo := opts.repo.RepoName()
-	go func() {
-		vis, err := discovery.FetchRepoVisibility(apiClient, hostname, visOwner, visRepo)
-		visCh <- visResult{vis: vis, err: err}
-	}()
+	blobCache := discovery.NewBlobCache()
+	defer func() { _ = blobCache.Close() }()
+	prefetch := prefetchForInstall(opts.SkillName)
+	isPathInstall := discovery.IsSkillPath(opts.SkillName)
 
-	resolved, err := resolveVersion(opts, apiClient, hostname)
+	// When installing without an explicit version and not by path, speculatively
+	// fetch the HEAD recursive tree in parallel with GraphQL ref resolution.
+	// When the resolved commit equals HEAD (true for repos without releases and
+	// repos whose latest release is HEAD), this eliminates an entire round trip.
+	type headTreeResult struct {
+		tree *discovery.RecursiveTree
+		err  error
+	}
+	var headTreeCh chan headTreeResult
+	var cancelHeadTree context.CancelFunc
+	if opts.version == "" && !isPathInstall {
+		var treeCtx context.Context
+		treeCtx, cancelHeadTree = context.WithCancel(context.Background())
+		headTreeCh = make(chan headTreeResult, 1)
+		owner, name := opts.repo.RepoOwner(), opts.repo.RepoName()
+		go func() {
+			t, treeErr := discovery.FetchRecursiveTree(treeCtx, apiClient, hostname, owner, name, "HEAD")
+			headTreeCh <- headTreeResult{tree: t, err: treeErr}
+		}()
+		defer func() {
+			cancelHeadTree()
+			if headTreeCh != nil {
+				<-headTreeCh
+			}
+		}()
+	}
+
+	// Fetch repository metadata, resolve the target ref, and (when a skill
+	// argument was provided) prefetch SKILL.md (plus the 1-level tree for
+	// path-based installs) in one GraphQL round trip.
+	repoRef, err := resolveRepoAndVersion(opts, apiClient, hostname, prefetch, blobCache)
 	if err != nil {
 		return err
 	}
+	repository := repoRef.Repository
+	resolved := repoRef.Ref
 
 	var selectedSkills []discovery.Skill
 
-	if discovery.IsSkillPath(opts.SkillName) {
-		opts.IO.StartProgressIndicatorWithLabel("Looking up skill")
-		skill, err := discovery.DiscoverSkillByPath(apiClient, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), resolved.SHA, opts.SkillName)
-		opts.IO.StopProgressIndicator()
-		if err != nil {
-			return err
+	if isPathInstall {
+		if repoRef.PrefetchedFound {
+			if repoRef.PrefetchedErr != nil {
+				return repoRef.PrefetchedErr
+			}
+			selectedSkills = []discovery.Skill{*repoRef.PrefetchedSkill}
+		} else {
+			opts.IO.StartProgressIndicatorWithLabel("Looking up skill")
+			skill, err := discovery.DiscoverSkillByPathGraphQL(apiClient, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), resolved.SHA, opts.SkillName, blobCache)
+			opts.IO.StopProgressIndicator()
+			if err != nil {
+				return err
+			}
+			selectedSkills = []discovery.Skill{*skill}
 		}
-		selectedSkills = []discovery.Skill{*skill}
 	} else {
-		skills, err := discoverSkills(opts, apiClient, hostname, resolved)
+		var prefetchedTree *discovery.RecursiveTree
+		if headTreeCh != nil {
+			if repoRef.HeadOID != "" && resolved.SHA == repoRef.HeadOID {
+				opts.IO.StartProgressIndicatorWithLabel("Discovering skills")
+				ht := <-headTreeCh
+				opts.IO.StopProgressIndicator()
+				headTreeCh = nil
+				// GitHub's git/trees/HEAD endpoint currently echoes the
+				// resolved commit SHA, while the API schema describes a root
+				// tree SHA. Accept either the resolved commit SHA or the HEAD
+				// commit's root tree OID so prefetch reuse works across both
+				// representations while discarding the tree if HEAD moved.
+				if ht.err == nil && ht.tree != nil &&
+					(ht.tree.SHA == resolved.SHA || (repoRef.HeadTreeOID != "" && ht.tree.SHA == repoRef.HeadTreeOID)) {
+					prefetchedTree = ht.tree
+				}
+			} else {
+				cancelHeadTree()
+				<-headTreeCh
+				headTreeCh = nil
+			}
+		}
+
+		skills, err := discoverSkills(opts, apiClient, hostname, resolved, prefetchedTree)
 		if err != nil {
 			return err
 		}
@@ -323,7 +372,7 @@ func installRun(opts *InstallOptions) error {
 			sourceHint:  ghrepo.FullName(opts.repo),
 			fetchDescriptions: func() {
 				opts.IO.StartProgressIndicatorWithLabel("Fetching skill info")
-				discovery.FetchDescriptionsConcurrent(apiClient, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), skills, nil)
+				discovery.FetchDescriptionsWithCache(apiClient, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), skills, blobCache, nil)
 				opts.IO.StopProgressIndicator()
 			},
 		})
@@ -343,19 +392,15 @@ func installRun(opts *InstallOptions) error {
 	// to the original source repo. If detected, offer to install directly
 	// from upstream instead.
 	if len(selectedSkills) == 1 && selectedSkills[0].BlobSHA != "" {
-		upstreamRepo, detected, err := checkUpstreamProvenance(opts, apiClient, hostname, selectedSkills[0], resolved.SHA)
+		upstreamRepo, detected, err := checkUpstreamProvenance(opts, apiClient, hostname, selectedSkills[0], blobCache)
 		if err != nil {
 			return err
 		}
 		if upstreamRepo != nil {
 			redirectDims := map[string]string{}
-			select {
-			case r := <-visCh:
-				if r.err == nil && r.vis == discovery.RepoVisibilityPublic {
-					redirectDims["from_owner"] = visOwner
-					redirectDims["from_repo"] = visRepo
-				}
-			case <-time.After(visibilityWaitTimeout):
+			if repository.Visibility == discovery.RepoVisibilityPublic {
+				redirectDims["from_owner"] = opts.repo.RepoOwner()
+				redirectDims["from_repo"] = opts.repo.RepoName()
 			}
 			opts.Telemetry.Record(ghtelemetry.Event{
 				Type:       "skill_upstream_redirect",
@@ -384,7 +429,10 @@ func installRun(opts *InstallOptions) error {
 		return err
 	}
 
-	gitRoot := installer.ResolveGitRoot(opts.GitClient)
+	var gitRoot string
+	if needsGitRoot(opts, selectedHosts, scope) {
+		gitRoot = installer.ResolveGitRoot(opts.GitClient)
+	}
 	homeDir := installer.ResolveHomeDir()
 	repoSource = ghrepo.FullName(opts.repo)
 
@@ -393,7 +441,11 @@ func installRun(opts *InstallOptions) error {
 		return err
 	}
 
-	for _, plan := range plans {
+	if len(plans) > 1 {
+		blobCache.EnableDiskSpill()
+	}
+
+	for i, plan := range plans {
 		if len(plans) > 1 {
 			fmt.Fprintf(opts.IO.ErrOut, "\nInstalling to %s for %s...\n", friendlyDir(plan.dir), formatPlanHosts(plan.hosts))
 		}
@@ -402,12 +454,15 @@ func installRun(opts *InstallOptions) error {
 			Host:       hostname,
 			Owner:      opts.repo.RepoOwner(),
 			Repo:       opts.repo.RepoName(),
+			RepoID:     repository.ID,
 			Ref:        resolved.Ref,
 			SHA:        resolved.SHA,
 			PinnedRef:  opts.Pin,
 			Skills:     plan.skills,
 			Dir:        plan.dir,
 			Client:     apiClient,
+			BlobCache:  blobCache,
+			CacheBlobs: i < len(plans)-1,
 			OnProgress: installProgress(opts.IO, len(plan.skills)),
 		})
 
@@ -416,9 +471,11 @@ func installRun(opts *InstallOptions) error {
 				fmt.Fprintf(opts.IO.ErrOut, "%s %s\n", cs.WarningIcon(), w)
 			}
 
+			displayDir := friendlyDir(result.Dir)
+			shortRef := discovery.ShortRef(resolved.Ref)
 			for _, name := range result.Installed {
 				fmt.Fprintf(opts.IO.Out, "%s Installed %s (from %s@%s) in %s\n",
-					cs.SuccessIcon(), name, repoSource, discovery.ShortRef(resolved.Ref), friendlyDir(result.Dir))
+					cs.SuccessIcon(), name, repoSource, shortRef, displayDir)
 			}
 
 			printFileTree(opts.IO.ErrOut, cs, result.Dir, result.Installed)
@@ -436,19 +493,14 @@ func installRun(opts *InstallOptions) error {
 		"skill_host_type": ghinstance.CategorizeHost(opts.repo.RepoHost()),
 		"upstream_source": upstreamSource,
 	}
-	select {
-	case r := <-visCh:
-		if r.err == nil {
-			dims["repo_visibility"] = string(r.vis)
-			if r.vis == discovery.RepoVisibilityPublic {
-				dims["skill_owner"] = opts.repo.RepoOwner()
-				dims["skill_repo"] = opts.repo.RepoName()
-				dims["skill_names"] = mapSkillsToNames(selectedSkills)
-			}
-		} else {
-			dims["repo_visibility"] = "unknown"
+	if vis := repository.Visibility; vis != "" {
+		dims["repo_visibility"] = string(vis)
+		if vis == discovery.RepoVisibilityPublic {
+			dims["skill_owner"] = opts.repo.RepoOwner()
+			dims["skill_repo"] = opts.repo.RepoName()
+			dims["skill_names"] = mapSkillsToNames(selectedSkills)
 		}
-	case <-time.After(visibilityWaitTimeout):
+	} else {
 		dims["repo_visibility"] = "unknown"
 	}
 	opts.Telemetry.Record(ghtelemetry.Event{
@@ -458,14 +510,6 @@ func installRun(opts *InstallOptions) error {
 
 	return nil
 }
-
-// visibilityWaitTimeout is how long to wait at telemetry-emit time for
-// the in-flight repo visibility fetch before giving up and emitting
-// repo_visibility="unknown". By this point the command has already done
-// several serial API calls and (for install) a git sparse-checkout, so
-// the fetch has almost always completed; this budget is a short safety
-// net for the case where that single REST call has stalled.
-const visibilityWaitTimeout = 200 * time.Millisecond
 
 func mapSkillsToNames(skills []discovery.Skill) string {
 	names := make([]string, len(skills))
@@ -542,7 +586,10 @@ func runLocalInstall(opts *InstallOptions) error {
 		return err
 	}
 
-	gitRoot := installer.ResolveGitRoot(opts.GitClient)
+	var gitRoot string
+	if needsGitRoot(opts, selectedHosts, scope) {
+		gitRoot = installer.ResolveGitRoot(opts.GitClient)
+	}
 	homeDir := installer.ResolveHomeDir()
 
 	plans, err := buildInstallPlans(opts, selectedSkills, selectedHosts, scope, gitRoot, homeDir, canPrompt)
@@ -564,9 +611,10 @@ func runLocalInstall(opts *InstallOptions) error {
 			return err
 		}
 
+		displayDir := friendlyDir(result.Dir)
 		for _, name := range result.Installed {
 			fmt.Fprintf(opts.IO.Out, "Installed %s (from %s) in %s\n",
-				name, opts.SkillSource, friendlyDir(result.Dir))
+				name, opts.SkillSource, displayDir)
 		}
 
 		printFileTree(opts.IO.ErrOut, cs, result.Dir, result.Installed)
@@ -620,21 +668,60 @@ func cutLast(s, sep string) (before, after string, found bool) {
 	return s, "", false
 }
 
-func resolveVersion(opts *InstallOptions, client *api.Client, hostname string) (*discovery.ResolvedRef, error) {
+func prefetchForInstall(skillName string) discovery.PrefetchOptions {
+	if skillName == "" {
+		return discovery.PrefetchOptions{}
+	}
+	if discovery.IsSkillPath(skillName) {
+		return discovery.PrefetchOptions{
+			SkillPath:   skillName,
+			IncludeTree: true,
+		}
+	}
+	if strings.HasPrefix(skillName, "[") {
+		return discovery.PrefetchOptions{}
+	}
+	return discovery.PrefetchOptions{
+		SkillPath: "skills/" + skillName,
+	}
+}
+
+func needsGitRoot(opts *InstallOptions, hosts []*registry.AgentHost, scope registry.Scope) bool {
+	if opts.Dir == "" && scope == registry.ScopeProject {
+		return true
+	}
+	for _, h := range hosts {
+		if h.ID == "kiro-cli" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveRepoAndVersion(opts *InstallOptions, client *api.Client, hostname string, prefetch discovery.PrefetchOptions, cache *discovery.BlobCache) (*discovery.ResolvedRepoRef, error) {
 	opts.IO.StartProgressIndicatorWithLabel("Resolving version")
-	resolved, err := discovery.ResolveRef(client, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), opts.version)
+	resolved, err := discovery.ResolveRepoAndRef(client, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), opts.version, prefetch, cache)
 	opts.IO.StopProgressIndicator()
 	if err != nil {
+		if _, ok := errors.AsType[*discovery.RepoLookupError](err); ok {
+			return nil, err
+		}
 		return nil, fmt.Errorf("could not resolve version: %w", err)
 	}
-	fmt.Fprintf(opts.IO.ErrOut, "Using ref %s (%s)\n", discovery.ShortRef(resolved.Ref), git.ShortSHA(resolved.SHA))
+	fmt.Fprintf(opts.IO.ErrOut, "Using ref %s (%s)\n", discovery.ShortRef(resolved.Ref.Ref), git.ShortSHA(resolved.Ref.SHA))
 	return resolved, nil
 }
 
-func discoverSkills(opts *InstallOptions, client *api.Client, hostname string, resolved *discovery.ResolvedRef) ([]discovery.Skill, error) {
-	opts.IO.StartProgressIndicatorWithLabel("Discovering skills")
-	allSkills, err := discovery.DiscoverSkillsWithOptions(client, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), resolved.SHA, discovery.DiscoverOptions{})
-	opts.IO.StopProgressIndicator()
+func discoverSkills(opts *InstallOptions, client *api.Client, hostname string, resolved *discovery.ResolvedRef, prefetchedTree *discovery.RecursiveTree) ([]discovery.Skill, error) {
+	var allSkills []discovery.Skill
+	var err error
+	if prefetchedTree != nil {
+		allSkills, err = discovery.DiscoverSkillsFromTree(opts.repo.RepoOwner(), opts.repo.RepoName(), prefetchedTree, discovery.DiscoverOptions{IncludeFiles: true})
+	} else {
+		opts.IO.StartProgressIndicatorWithLabel("Discovering skills")
+		allSkills, err = discovery.DiscoverSkillsWithOptions(client, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), resolved.SHA, discovery.DiscoverOptions{IncludeFiles: true})
+		opts.IO.StopProgressIndicator()
+	}
 	if err != nil {
 		if treeTooLarge, ok := errors.AsType[*discovery.TreeTooLargeError](err); ok {
 			fmt.Fprintf(opts.IO.ErrOut, "%s\n  Use path-based install instead: gh skill install %s/%s skills/<skill-name>\n",
@@ -782,7 +869,7 @@ func listAvailableSkills(opts *InstallOptions, skills []discovery.Skill, sel ski
 	table := tableprinter.New(opts.IO, tableprinter.WithHeader("SKILL", "DESCRIPTION"))
 	for _, s := range skills {
 		table.AddField(s.DisplayName())
-		desc := s.Description
+		desc := iostreams.NewUntrusted(s.Description).String()
 		if isTTY {
 			desc = text.Truncate(descWidth, desc)
 		}
@@ -861,7 +948,7 @@ func skillSearchFunc(skills []discovery.Skill, labelWidth int) func(string) prom
 			keys[i] = s.DisplayName()
 			label := s.DisplayName()
 			if s.Description != "" {
-				label = fmt.Sprintf("%s - %s", label, text.RemoveExcessiveWhitespace(s.Description))
+				label = fmt.Sprintf("%s - %s", label, text.RemoveExcessiveWhitespace(iostreams.NewUntrusted(s.Description).String()))
 			}
 			labels[i] = text.Truncate(labelWidth, label)
 		}
@@ -1086,13 +1173,13 @@ func existingSkillPrompt(targetDir string, incoming discovery.Skill) string {
 		return fmt.Sprintf("Skill %q already exists. Overwrite?", incoming.DisplayName())
 	}
 
-	result, err := frontmatter.Parse(string(data))
-	if err != nil || result.Metadata.Meta == nil {
+	meta, err := frontmatter.ParseMetadata(string(data))
+	if err != nil || meta.Meta == nil {
 		return fmt.Sprintf("Skill %q already exists. Overwrite?", incoming.DisplayName())
 	}
 
-	repoInfo, _, err := source.ParseMetadataRepo(result.Metadata.Meta)
-	ref, _ := result.Metadata.Meta["github-ref"].(string)
+	repoInfo, _, err := source.ParseMetadataRepo(meta.Meta)
+	ref, _ := meta.Meta["github-ref"].(string)
 	if err != nil {
 		return fmt.Sprintf("Skill %q already exists. Overwrite?", incoming.DisplayName())
 	}
@@ -1145,12 +1232,14 @@ func printFileTree(w io.Writer, cs *iostreams.ColorScheme, dir string, skillName
 	if len(skillNames) == 0 {
 		return
 	}
-	fmt.Fprintln(w)
+	bw := bufio.NewWriterSize(w, 32*1024)
+	fmt.Fprintln(bw)
 	for _, name := range skillNames {
 		skillDir := filepath.Join(dir, filepath.FromSlash(name))
-		fmt.Fprintf(w, "  %s\n", cs.Bold(name+"/"))
-		printTreeDir(w, cs, skillDir, "  ")
+		fmt.Fprintf(bw, "  %s\n", cs.Bold(name+"/"))
+		printTreeDir(bw, cs, skillDir, "  ")
 	}
+	_ = bw.Flush()
 }
 
 func printTreeDir(w io.Writer, cs *iostreams.ColorScheme, dir, indent string) {
@@ -1168,11 +1257,12 @@ func printTreeDir(w io.Writer, cs *iostreams.ColorScheme, dir, indent string) {
 			childIndent = "    "
 		}
 		name := entry.Name()
+		displayName := iostreams.NewUntrusted(name).String()
 		if entry.IsDir() {
-			fmt.Fprintf(w, "%s%s%s\n", indent, cs.Muted(connector), cs.Bold(name+"/"))
+			fmt.Fprintf(w, "%s%s%s\n", indent, cs.Muted(connector), cs.Bold(displayName+"/"))
 			printTreeDir(w, cs, filepath.Join(dir, name), indent+cs.Muted(childIndent))
 		} else {
-			fmt.Fprintf(w, "%s%s%s\n", indent, cs.Muted(connector), name)
+			fmt.Fprintf(w, "%s%s%s\n", indent, cs.Muted(connector), displayName)
 		}
 	}
 }
@@ -1282,42 +1372,35 @@ func filterHiddenDirSkills(opts *InstallOptions, allSkills []discovery.Skill) ([
 	return r.Standard, nil
 }
 
-// checkUpstreamProvenance fetches the skill's SKILL.md via the contents API
-// to check if it contains github-repo metadata pointing to a different
-// repository, indicating the skill was re-published from an upstream source.
+// checkUpstreamProvenance inspects the skill's SKILL.md to check if it
+// contains github-repo metadata pointing to a different repository, indicating
+// the skill was re-published from an upstream source. When SKILL.md is already
+// in blobCache, no network call is made; otherwise it is fetched via the blobs
+// API and cached so installer.Install does not download it a second time.
 // In interactive mode, the user is asked whether to install from the
 // re-publisher or redirect to the upstream. Non-interactive mode always
 // installs from the re-publisher.
 // Returns (repo to redirect to, whether upstream was detected, error).
-func checkUpstreamProvenance(opts *InstallOptions, client *api.Client, hostname string, skill discovery.Skill, commitSHA string) (ghrepo.Interface, bool, error) {
-	u, err := safeurl.JoinPath("repos", opts.repo.RepoOwner(), opts.repo.RepoName(), "contents", skill.Path+"/SKILL.md")
-	if err != nil {
-		return nil, false, err
+func checkUpstreamProvenance(opts *InstallOptions, client *api.Client, hostname string, skill discovery.Skill, blobCache *discovery.BlobCache) (ghrepo.Interface, bool, error) {
+	var content string
+	if cached, ok := blobCache.Get(skill.BlobSHA); ok {
+		content = string(cached)
+	} else {
+		fetched, err := discovery.FetchBlob(client, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), skill.BlobSHA)
+		if err != nil {
+			return nil, false, nil //nolint:nilerr // best-effort check; failing to fetch is not fatal
+		}
+		content = fetched.Raw()
+		blobCache.Set(skill.BlobSHA, []byte(content))
 	}
-	u.SetQuery("ref", commitSHA)
-	var fileResp struct {
-		Content  string `json:"content"`
-		Encoding string `json:"encoding"`
-	}
-	if err := client.REST(hostname, "GET", u.String(), nil, &fileResp); err != nil {
-		return nil, false, nil //nolint:nilerr // best-effort check; failing to fetch is not fatal
-	}
-	if fileResp.Encoding != "base64" {
-		return nil, false, nil
-	}
-	decoded, decodeErr := io.ReadAll(base64.NewDecoder(base64.StdEncoding, strings.NewReader(fileResp.Content)))
-	if decodeErr != nil {
-		return nil, false, nil //nolint:nilerr // best-effort; decode failure is not fatal
-	}
-	content := string(decoded)
 
-	result, parseErr := frontmatter.Parse(content)
-	if parseErr != nil || result.Metadata.Meta == nil {
+	meta, parseErr := frontmatter.ParseMetadata(content)
+	if parseErr != nil || meta.Meta == nil {
 		//nolint:nilerr // unparsable frontmatter means no upstream to detect
 		return nil, false, nil
 	}
 
-	existingRepo, _ := result.Metadata.Meta["github-repo"].(string)
+	existingRepo, _ := meta.Meta["github-repo"].(string)
 	if existingRepo == "" {
 		return nil, false, nil
 	}
@@ -1334,7 +1417,7 @@ func checkUpstreamProvenance(opts *InstallOptions, client *api.Client, hostname 
 	}
 
 	cs := opts.IO.ColorScheme()
-	upstreamLabel := ghrepo.FullName(upstreamRepo)
+	upstreamLabel := iostreams.NewUntrusted(ghrepo.FullName(upstreamRepo)).String()
 	repoSource := ghrepo.FullName(opts.repo)
 
 	fmt.Fprintf(opts.IO.ErrOut, "%s This skill was originally published in %s\n", cs.WarningIcon(), upstreamLabel)

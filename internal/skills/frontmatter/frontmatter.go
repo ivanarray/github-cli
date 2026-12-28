@@ -3,6 +3,7 @@ package frontmatter
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/cli/cli/v2/internal/skills/source"
@@ -26,33 +27,48 @@ type ParseResult struct {
 	RawYAML  map[string]any
 }
 
-// Parse extracts YAML frontmatter from a SKILL.md file.
-// Frontmatter is delimited by --- on its own lines.
-func Parse(content string) (*ParseResult, error) {
+// extractFrontmatter splits SKILL.md content into the raw YAML frontmatter
+// section, the remaining body, and whether a valid frontmatter block was found.
+func extractFrontmatter(content string) (yamlContent, body string, found bool) {
 	trimmed := strings.TrimLeft(content, "\r\n")
 	if !strings.HasPrefix(trimmed, delimiter) {
-		return &ParseResult{Body: content}, nil
+		return "", content, false
 	}
 
 	rest := trimmed[len(delimiter):]
 	rest = strings.TrimLeft(rest, "\r\n")
 	before, after, ok := strings.Cut(rest, "\n"+delimiter)
 	if !ok {
+		return "", content, false
+	}
+
+	return before, strings.TrimLeft(after, "\r\n"), true
+}
+
+// Parse extracts YAML frontmatter from a SKILL.md file.
+// Frontmatter is delimited by --- on its own lines.
+func Parse(content string) (*ParseResult, error) {
+	yamlContent, body, ok := extractFrontmatter(content)
+	if !ok {
 		return &ParseResult{Body: content}, nil
 	}
 
-	yamlContent := before
-	body := after
-	body = strings.TrimLeft(body, "\r\n")
-
-	var rawYAML map[string]any
-	if err := yaml.Unmarshal([]byte(yamlContent), &rawYAML); err != nil {
+	// Parse YAML once into an AST, then decode both the raw map and typed
+	// Metadata from the same node to avoid parsing the YAML text twice.
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(yamlContent), &node); err != nil {
 		return nil, fmt.Errorf("invalid frontmatter YAML: %w", err)
 	}
 
+	var rawYAML map[string]any
 	var meta Metadata
-	if err := yaml.Unmarshal([]byte(yamlContent), &meta); err != nil {
-		return nil, fmt.Errorf("invalid frontmatter YAML: %w", err)
+	if node.Kind != 0 {
+		if err := node.Decode(&rawYAML); err != nil {
+			return nil, fmt.Errorf("invalid frontmatter YAML: %w", err)
+		}
+		if err := node.Decode(&meta); err != nil {
+			return nil, fmt.Errorf("invalid frontmatter YAML: %w", err)
+		}
 	}
 
 	return &ParseResult{
@@ -62,12 +78,29 @@ func Parse(content string) (*ParseResult, error) {
 	}, nil
 }
 
+// ParseMetadata extracts only the typed frontmatter Metadata from a SKILL.md
+// file, avoiding the extra map allocation of Parse when callers do not need
+// RawYAML or Body.
+func ParseMetadata(content string) (Metadata, error) {
+	yamlContent, _, ok := extractFrontmatter(content)
+	if !ok {
+		return Metadata{}, nil
+	}
+
+	var meta Metadata
+	if err := yaml.Unmarshal([]byte(yamlContent), &meta); err != nil {
+		return Metadata{}, fmt.Errorf("invalid frontmatter YAML: %w", err)
+	}
+	return meta, nil
+}
+
 // InjectGitHubMetadata adds GitHub tracking metadata to the spec-defined
 // "metadata" map in frontmatter. Keys are prefixed with "github-" to avoid
 // collisions with other tools' metadata.
+// repoID is the repository's immutable GitHub ID; 0 means unknown.
 // pinnedRef is the user's explicit --pin value; empty string means unpinned.
 // skillPath is the skill's source path in the repo (e.g. "skills/author/my-skill").
-func InjectGitHubMetadata(content string, host, owner, repo, ref, treeSHA, pinnedRef, skillPath string) (string, error) {
+func InjectGitHubMetadata(content string, host, owner, repo string, repoID int64, ref, treeSHA, pinnedRef, skillPath string) (string, error) {
 	result, err := Parse(content)
 	if err != nil {
 		return "", err
@@ -83,6 +116,11 @@ func InjectGitHubMetadata(content string, host, owner, repo, ref, treeSHA, pinne
 	}
 	delete(meta, "github-owner")
 	meta["github-repo"] = source.BuildRepoURL(host, owner, repo)
+	if repoID != 0 {
+		meta["github-repo-id"] = strconv.FormatInt(repoID, 10)
+	} else {
+		delete(meta, "github-repo-id")
+	}
 	meta["github-ref"] = ref
 	delete(meta, "github-sha")
 	meta["github-tree-sha"] = treeSHA
@@ -115,6 +153,7 @@ func InjectLocalMetadata(content string, sourcePath string) (string, error) {
 	}
 	delete(meta, "github-owner")
 	delete(meta, "github-repo")
+	delete(meta, "github-repo-id")
 	delete(meta, "github-ref")
 	delete(meta, "github-sha")
 	delete(meta, "github-tree-sha")

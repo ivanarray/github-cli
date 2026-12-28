@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"syscall"
@@ -33,9 +35,22 @@ var errRefreshableNotFound = errors.New("no refreshable credentials found")
 // expiry-based refresh decisions.
 var timeNow = time.Now
 
-// keyringDelete removes a keyring secret during the login purges. It is a package-level indirection so tests can
-// simulate a delete that silently leaves the secret in place, which the keyring mock cannot express.
+// keyringDelete removes a keyring secret during the login purges and the removal of a rejected credential. It is a
+// package-level indirection so tests can simulate a delete that silently leaves the secret in place, which the keyring
+// mock cannot express.
 var keyringDelete = keyring.Delete
+
+// keyringSet stores a refreshable credential, or the probe of checkCredentialStorageWritable, in the keyring. It is a
+// package-level indirection so tests can simulate a keyring that can be read but not written, which the keyring mock
+// cannot express.
+var keyringSet = keyring.Set
+
+// writeCheckKeyringService and writeCheckKeyringUser name the keyring entry checkCredentialStorageWritable writes.
+// The service is not of the "gh:<hostname>" form, so it cannot collide with a stored credential.
+const (
+	writeCheckKeyringService = "gh:_write_check"
+	writeCheckKeyringUser    = "gh"
+)
 
 // refreshLockFile names the cross-process lock, in the state directory, that serializes credential-store
 // read-modify-writes so they cannot race a token refresh. The name is refresh-centric because protecting the
@@ -94,6 +109,17 @@ func isRefreshLockInaccessible(err error) bool {
 // The reload refreshes the shared configuration in place, so any config changes not yet written to disk are discarded.
 // That is acceptable on the refresh path because mutations are persisted as they happen.
 func (c *AuthConfig) withFreshConfigForRefresh(fn func(lockErr error) error) error {
+	return c.withRefreshLock(func(lockErr error) error {
+		if err := c.reload(); err != nil {
+			return fmt.Errorf("could not reload configuration: %w", err)
+		}
+		return fn(lockErr)
+	})
+}
+
+// withRefreshLock runs fn while holding the locks described in withFreshConfigForRefresh, without reloading the
+// configuration. refreshCredentialForUser uses it so it can log the start of an attempt before reloading.
+func (c *AuthConfig) withRefreshLock(fn func(lockErr error) error) error {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 
@@ -119,10 +145,6 @@ func (c *AuthConfig) withFreshConfigForRefresh(fn func(lockErr error) error) err
 		unlock = u
 	}
 	defer unlock()
-
-	if err := c.reload(); err != nil {
-		return fmt.Errorf("could not reload configuration: %w", err)
-	}
 
 	return fn(lockErr)
 }
@@ -335,7 +357,7 @@ func (c *AuthConfig) setRefreshableInKeyring(hostname, username string, credenti
 	if err != nil {
 		return errors.New("could not encode refreshable credentials")
 	}
-	return keyring.Set(refreshableServiceName(hostname), username, string(data))
+	return keyringSet(refreshableServiceName(hostname), username, string(data))
 }
 
 func (c *AuthConfig) setRefreshableInConfig(hostname, username string, credential gh.Credential) {
@@ -363,10 +385,22 @@ func (c *AuthConfig) setRefreshableInConfig(hostname, username string, credentia
 // on the verge of expiring is renewed before it can fail an in-flight request.
 const refreshExpiryLeeway = 10 * time.Minute
 
+// lockTimeoutRefreshLeeway is how close to expiry an access token must be for gh to refresh it after timing out on the
+// refresh lock. A lock held that long most likely belongs to a process stuck in its own exchange of the same refresh
+// token, so a token that is still valid for longer is used as is rather than spending the refresh token a second time.
+// A token closer to expiry is still refreshed, so gh keeps working when the lock holder never finishes.
+const lockTimeoutRefreshLeeway = 2 * time.Minute
+
 // accessTokenNeedsRefresh reports whether the credential's access token has expired or falls within refreshExpiryLeeway
 // of expiring as of now. A credential with no recorded expiry is treated as needing a refresh, since gh cannot prove
 // the token is still valid. A debug lifetime override is anchored at the token's original issuance.
 func accessTokenNeedsRefresh(credential gh.Credential, now time.Time) bool {
+	return accessTokenExpiresWithin(credential, now, refreshExpiryLeeway)
+}
+
+// accessTokenExpiresWithin reports whether the credential's access token has expired or expires within leeway of now,
+// following the rules of accessTokenNeedsRefresh.
+func accessTokenExpiresWithin(credential gh.Credential, now time.Time, leeway time.Duration) bool {
 	if credential.ExpiresAt == nil {
 		return true
 	}
@@ -375,7 +409,7 @@ func accessTokenNeedsRefresh(credential gh.Credential, now time.Time) bool {
 		issuedAt := credential.ExpiresAt.Add(-time.Duration(credential.ExpiresIn) * time.Second)
 		expiresAt = issuedAt.Add(lifetime)
 	}
-	return !now.Add(refreshExpiryLeeway).Before(expiresAt)
+	return !now.Add(leeway).Before(expiresAt)
 }
 
 // simulateRefreshTokenExpired simulates refresh token expiry when a debug lifetime override is set.
@@ -406,13 +440,15 @@ func credentialFromRefreshable(renewed gh.RefreshableCredential, source string) 
 
 // refreshCredentialForUser renews the given refreshable credential when its access token is expiring and persists the
 // renewal to the same storage the credential already lives in. The caller supplies the already-resolved credential. It
-// returns the credential to use and the outcome: RefreshStatusUnnecessary when the token is still valid,
-// RefreshStatusInapplicable when no refresher is configured, RefreshStatusExpired when the server rejected the refresh
-// token (in which case the user's stored credential is removed so re-authentication is required), RefreshStatusFailed
+// returns the credential to use and the outcome: RefreshStatusUnnecessary when the token is still valid, another
+// process replaced the stored credential (see credentialRotatedByPeer), or the refresh lock timed out while the token
+// remains valid beyond lockTimeoutRefreshLeeway, RefreshStatusInapplicable when no refresher is
+// configured, RefreshStatusExpired when the server rejected the refresh token and no replacement was stored (in which
+// case the user's stored credential is removed so re-authentication is required), RefreshStatusFailed
 // when the exchange or persistence fails for a transient reason, RefreshStatusSkipped when the refresh lock file is
-// inaccessible (see isRefreshLockInaccessible), and RefreshStatusDone when a renewed credential was stored. The
-// re-read, token exchange, and write run as one unit under the cross-process refresh lock so concurrent gh processes
-// cannot each spend the rotating refresh token.
+// inaccessible (see isRefreshLockInaccessible) or the credential cannot be stored, and RefreshStatusDone when a renewed
+// credential was stored. The re-read, token exchange, and write run as one unit under the cross-process refresh lock so
+// concurrent gh processes cannot each spend the rotating refresh token.
 func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credential gh.Credential) (gh.Credential, gh.RefreshStatus, error) {
 	if !accessTokenNeedsRefresh(credential, timeNow()) {
 		return credential, gh.RefreshStatusUnnecessary, nil
@@ -423,14 +459,59 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 
 	result := credential
 	status := gh.RefreshStatusFailed
-	err := c.withFreshConfigForRefresh(func(lockErr error) error {
+
+	attempt := refreshAttempt{
+		outcome:      refreshOutcomeIncomplete,
+		lock:         refreshLockStateUnknown,
+		storage:      refreshStorageUnknown,
+		storageError: refreshStorageErrorNone,
+	}
+	releaseSignals := func() {}
+	defer func() { releaseSignals() }()
+	defer func() { c.recordRefreshAttempt(hostname, attempt) }()
+	started := time.Now()
+
+	err := c.withRefreshLock(func(lockErr error) (err error) {
+		attempt.lockWait = time.Since(started)
+		attempt.lock = refreshLockState(lockErr)
 		lockHeld := lockErr == nil
+		c.startRefreshLog(credential.ExpiresAt, lockErr, attempt.lockWait)
+		defer func() { c.endRefreshLog(attempt, err) }()
+		// Reload only after logging the start, so a failed reload still leaves a complete attempt in the log.
+		if err = c.reload(); err != nil {
+			attempt.outcome = refreshOutcomeReloadFailed
+			err = fmt.Errorf("could not reload configuration: %w", err)
+			c.warnRefreshFailed(hostname, username, err)
+			return err
+		}
 		// Re-read under the lock: another gh process may have refreshed the credential while we waited for it.
 		current, secure, err := c.refreshableForUser(hostname, username)
 		if err != nil {
+			attempt.outcome = refreshOutcomeReadFailed
+			// A missing credential means it was removed in the meantime, for example after a rejected refresh token,
+			// and whatever removed it is responsible for telling the user. An unavailable keyring also reads as
+			// missing, but it would have hidden the credential from the caller too, so it rarely gets this far.
+			if !errors.Is(err, errRefreshableNotFound) {
+				c.addWarning(fmt.Sprintf(
+					"Could not read the stored token of account %s on %s to refresh it: %v. "+
+						"The token has expired or is about to expire, so requests may fail. "+
+						"If this persists, run `gh auth login -h %s` to sign in again.",
+					username, hostname, err, hostname))
+			}
 			return err
 		}
+		attempt.storage = refreshStorageType(secure)
 		if !accessTokenNeedsRefresh(current, timeNow()) {
+			attempt.outcome = refreshOutcomeAlreadyFresh
+			result = current
+			status = gh.RefreshStatusUnnecessary
+			return nil
+		}
+		// A lock held past refreshLockTimeout most likely belongs to a process stuck in its own exchange of this refresh
+		// token. Spending it again could only race that process, so keep presenting a token that is still valid for a
+		// while. See lockTimeoutRefreshLeeway.
+		if errors.Is(lockErr, flock.ErrTimeout) && !accessTokenExpiresWithin(current, timeNow(), lockTimeoutRefreshLeeway) {
+			attempt.outcome = refreshOutcomeLockTimeoutSkipped
 			result = current
 			status = gh.RefreshStatusUnnecessary
 			return nil
@@ -441,6 +522,7 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		// attempt the exchange and keep presenting the current access token. Even if it looks expired, the server
 		// may still accept it (for example under clock skew), so let the server decide.
 		if isRefreshLockInaccessible(lockErr) {
+			attempt.outcome = refreshOutcomeSkipped
 			result = current
 			status = gh.RefreshStatusSkipped
 			c.addWarning(fmt.Sprintf(
@@ -455,51 +537,136 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			// handling below, including gating destructive cleanup on lockHeld.
 			result = gh.Credential{}
 			status = gh.RefreshStatusExpired
+			attempt.outcome = refreshOutcomeRejectedKept
 			if lockHeld {
-				_ = c.removeCredentialForUser(hostname, username)
+				c.removeRejectedCredential(hostname, username, secure, &attempt)
+			} else {
+				c.warnRejectedKept(hostname, username)
 			}
 			return gh.ErrRefreshTokenInvalid
 		}
+		// Check that a credential can be stored before spending the refresh token. The server rotates the refresh token
+		// on exchange, so a renewed credential that cannot be stored leaves the stored one unusable. Storage that refuses
+		// a write, such as a keyring a sandbox denies access to, would most likely refuse the renewed credential too, so
+		// keep presenting the current access token instead, for the same reasons as the inaccessible lock above.
+		preflightStarted := time.Now()
+		err = checkCredentialStorageWritable(secure)
+		attempt.preflight = time.Since(preflightStarted)
+		c.appendRefreshLog(refreshLogEntry{
+			Event:    refreshLogEventPreflight,
+			Duration: refreshLogMillis(attempt.preflight),
+			Error:    refreshLogError(err),
+		})
+		if err != nil {
+			attempt.outcome = refreshOutcomeStorageUnwritable
+			attempt.storageError = refreshStorageErrorKind(err)
+			result = current
+			status = gh.RefreshStatusSkipped
+			storageKind := "plaintext"
+			if secure {
+				storageKind = "keyring"
+			}
+			c.addWarning(fmt.Sprintf(
+				"Skipped refreshing the token of account %s on %s because gh could not store credentials (%s): %v. "+
+					"The token has expired or is about to expire. If gh is running in a sandbox, it may not be allowed "+
+					"to write to the system keyring or gh's configuration directory; run the command outside of it.",
+				username, hostname, storageKind, err))
+			return fmt.Errorf("skipped token refresh because the credential could not be stored: %w", err)
+		}
+		// From here on the refresh token may be spent, so a renewed credential must be stored before gh exits. Waiting
+		// for the lock stays interruptible, since nothing is lost by exiting then.
+		releaseSignals = ignoreTerminationSignals(c.errOut)
+		c.appendRefreshLog(refreshLogEntry{Event: refreshLogEventExchangeStart})
+		exchangeStarted := time.Now()
 		renewed, err := c.refresher.Refresh(current.RefreshToken, hostname)
+		attempt.exchange = time.Since(exchangeStarted)
+		// Round(0) strips the monotonic reading, so this difference follows the wall clock.
+		attempt.exchangeWall = time.Now().Round(0).Sub(exchangeStarted.Round(0))
+		c.appendRefreshLog(refreshLogEntry{
+			Event:        refreshLogEventExchange,
+			Duration:     refreshLogMillis(attempt.exchange),
+			WallDuration: refreshLogMillis(attempt.exchangeWall),
+			Error:        refreshLogError(err),
+		})
 		if err != nil {
 			result = current
 			// A refresh token the server rejects can never succeed on retry, so classify it distinctly from a
 			// transient failure to let callers advise re-authentication instead of a pointless retry.
-			if errors.Is(err, gh.ErrRefreshTokenInvalid) {
-				status = gh.RefreshStatusExpired
-				// The credential is now useless: we only reach a refresh because the access token is expiring or
-				// already expired, and the refresh token that could renew it has just been rejected, so no future
-				// call can revive it. Remove this user's stored credential so subsequent *WithRefresh callers
-				// resolve no refresh token and stop re-sending a request the server will always reject, which could
-				// otherwise hammer the token endpoint on every gh invocation.
-				//
-				// We deliberately wipe only this user's records and leave the active-user pointer and the rest of
-				// the host configuration alone, rather than reusing Logout. On a multi-user host Logout would
-				// silently switch the active account to a different user as a side effect of a token refresh, so a
-				// subsequent request would be sent as someone else entirely. That is a surprising and potentially
-				// dangerous behaviour. Leaving a dangling active user with no token is a deliberately broken state:
-				// gh treats it as unauthenticated and the user must run 'gh auth login' again before using gh.
-				//
-				// The removal only runs when the cross-process lock was held. Without the lock a rejection is
-				// ambiguous: a peer may have already spent this same single-use refresh token and be about to
-				// persist the replacement. Deleting here could race that peer and discard its valid credential,
-				// forcing a needless re-authentication. When the lock is unavailable we therefore leave storage
-				// untouched and let the peer's write stand, while still reporting the rejection so the caller can
-				// advise re-authentication. Removal is best effort even when attempted: a failure does not change
-				// the reported status, and we return an empty credential because the stored one is being discarded.
-				result = gh.Credential{}
-				if lockHeld {
-					_ = c.removeCredentialForUser(hostname, username)
-				}
+			if !errors.Is(err, gh.ErrRefreshTokenInvalid) {
+				attempt.outcome = refreshOutcomeExchangeFailed
+				// Some causes need action from the user, such as an unverified primary email address, which the server
+				// reports in the error message.
+				c.warnRefreshFailed(hostname, username, err)
+				return err
+			}
+
+			// A rejection does not prove the stored credential is dead. Another gh process may have spent the same
+			// refresh token moments earlier and stored its replacement, even though we held the lock: processes that
+			// resolve different state directories (for example, a different XDG_STATE_HOME or HOME) take different
+			// lock files while sharing the same keyring or hosts.yml. Re-read the store before giving up, and adopt
+			// a credential whose refresh token differs from the rejected one instead of deleting it. Its access token
+			// was just issued, so it is used as is, and the server decides whether it is still valid.
+			recheckStarted := time.Now()
+			rotated, ok := c.credentialRotatedByPeer(hostname, username, current.RefreshToken)
+			attempt.recheck = time.Since(recheckStarted)
+			if ok {
+				attempt.outcome = refreshOutcomeRejectedAdopted
+				result = rotated
+				status = gh.RefreshStatusUnnecessary
+				return nil
+			}
+
+			status = gh.RefreshStatusExpired
+			// The credential is now useless: we only reach a refresh because the access token is expiring or
+			// already expired, and the refresh token that could renew it has just been rejected, so no future
+			// call can revive it. Remove this user's stored credential so subsequent *WithRefresh callers
+			// resolve no refresh token and stop re-sending a request the server will always reject, which could
+			// otherwise hammer the token endpoint on every gh invocation.
+			//
+			// We deliberately wipe only this user's records and leave the active-user pointer and the rest of
+			// the host configuration alone, rather than reusing Logout. On a multi-user host Logout would
+			// silently switch the active account to a different user as a side effect of a token refresh, so a
+			// subsequent request would be sent as someone else entirely. That is a surprising and potentially
+			// dangerous behaviour. Leaving a dangling active user with no token is a deliberately broken state:
+			// gh treats it as unauthenticated and the user must run 'gh auth login' again before using gh.
+			//
+			// The removal only runs when the cross-process lock was held. Without the lock a rejection is
+			// ambiguous: a peer may have already spent this same single-use refresh token and be about to
+			// persist the replacement. Deleting here could race that peer and discard its valid credential,
+			// forcing a needless re-authentication. When the lock is unavailable we therefore leave storage
+			// untouched and let the peer's write stand, while still reporting the rejection so the caller can
+			// advise re-authentication. Removal is best effort even when attempted: a failure does not change
+			// the reported status, and we return an empty credential because the stored one is being discarded. A
+			// failed removal is still surfaced as a warning, since the stale credential would keep being presented.
+			result = gh.Credential{}
+			attempt.outcome = refreshOutcomeRejectedKept
+			if lockHeld {
+				c.removeRejectedCredential(hostname, username, secure, &attempt)
+			} else {
+				c.warnRejectedKept(hostname, username)
 			}
 			return err
 		}
 		newCredential := credentialFromRefreshable(renewed, current.Source)
 		if err := validateRefreshableCredential(newCredential); err != nil {
+			attempt.outcome = refreshOutcomeInvalidResponse
 			result = current
+			err = fmt.Errorf("the server returned an invalid credential: %w", err)
+			c.warnRefreshFailed(hostname, username, err)
 			return err
 		}
-		if err := c.persistRefreshedCredential(hostname, username, newCredential, secure); err != nil {
+		c.appendRefreshLog(refreshLogEntry{Event: refreshLogEventPersistStart})
+		persistStarted := time.Now()
+		err = c.persistRefreshedCredential(hostname, username, newCredential, secure)
+		attempt.persist = time.Since(persistStarted)
+		c.appendRefreshLog(refreshLogEntry{
+			Event:    refreshLogEventPersist,
+			Duration: refreshLogMillis(attempt.persist),
+			Error:    refreshLogError(err),
+		})
+		if err != nil {
+			attempt.outcome = refreshOutcomePersistFailed
+			attempt.storageError = refreshStorageErrorKind(err)
 			// This is a dead-end because the old credential is no longer usable (due to refresh) and the new one is
 			// failed to store.
 			//
@@ -507,17 +674,98 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			// but, subsequent flows in this process (most probably API calls) would fail because the new credential was
 			// not successfully persisted. So, returning the new token would be misleading and may cause unexpected
 			// failures in subsequent operations.
-			//
-			// We deliberately do not expose the underlying storage error for now; the caller only needs to know the
-			// refresh could not be completed.
 			result = current
+			c.addWarning(fmt.Sprintf(
+				"Refreshed the token of account %s on %s but could not store it: %v. "+
+					"The stored token can no longer be refreshed, so run `gh auth login -h %s` to sign in again. "+
+					"If gh is running in a sandbox, it may not be allowed to write to the system keyring or gh's "+
+					"configuration directory; run the command outside of it.",
+				username, hostname, err, hostname))
 			return fmt.Errorf("failed to persist refreshed credential; the user needs to re-authenticate via 'gh auth login': %w", err)
 		}
+		attempt.outcome = refreshOutcomeDone
 		result = newCredential
 		status = gh.RefreshStatusDone
 		return nil
 	})
 	return result, status, err
+}
+
+// warnRefreshFailed warns that refreshing the expiring token failed with err and the current token is used as is.
+// Callers of the refreshing token methods drop the returned error, so without it the user would only see the generic
+// HTTP 401 the stale token eventually earns.
+func (c *AuthConfig) warnRefreshFailed(hostname, username string, err error) {
+	c.addWarning(fmt.Sprintf(
+		"Could not refresh the token of account %s on %s: %v. "+
+			"The token has expired or is about to expire, so requests may fail until a refresh succeeds.",
+		username, hostname, err))
+}
+
+// refreshRejectionRecheckDelays are the pauses before each re-read in credentialRotatedByPeer. The first re-read is
+// immediate; the later ones give a peer that spent the same refresh token moments earlier time to finish storing its
+// replacement, since a keyring write takes tens of milliseconds and can occasionally take much longer.
+var refreshRejectionRecheckDelays = []time.Duration{0, 250 * time.Millisecond, 750 * time.Millisecond}
+
+// credentialRotatedByPeer re-reads the user's stored refreshable credential after the server rejected
+// rejectedRefreshToken, and returns it when its refresh token differs, which means another process (or a new login)
+// replaced the credential. Each attempt reloads the configuration from disk first, so a replacement written to
+// hosts.yml by another process is observed, not just one written to the keyring. It must run under
+// withFreshConfigForRefresh, whose in-place reload contract it relies on.
+func (c *AuthConfig) credentialRotatedByPeer(hostname, username, rejectedRefreshToken string) (gh.Credential, bool) {
+	sleep := c.sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	for _, delay := range refreshRejectionRecheckDelays {
+		sleep(delay)
+		// A failed reload still leaves the keyring readable, so carry on with the in-memory configuration.
+		_ = c.reload()
+		stored, _, err := c.refreshableForUser(hostname, username)
+		if err == nil && stored.RefreshToken != rejectedRefreshToken {
+			return stored, true
+		}
+	}
+	return gh.Credential{}, false
+}
+
+// warnRejectedKept warns that the server rejected the refresh token while gh did not hold the refresh lock, so the
+// stored credential was kept and the caller receives no token. Without the lock the rejection may only mean that a peer
+// spent the same refresh token first, so the advice to sign in again is conditional.
+func (c *AuthConfig) warnRejectedKept(hostname, username string) {
+	c.addWarning(fmt.Sprintf(
+		"The refresh token of account %s on %s was rejected, so gh could not authenticate as that account. gh kept the "+
+			"stored credential because another gh process may have renewed it at the same time. "+
+			"If this persists, run `gh auth login -h %s` to sign in again.",
+		username, hostname, hostname))
+}
+
+// removeRejectedCredential removes the user's stored credential after the server rejected its refresh token, and
+// records the outcome on attempt. secure tells whether the credential was read from the keyring.
+//
+// It deliberately returns no error. The removal is cleanup on a path that has already failed: the refresh reports the
+// rejection either way, and the user has to sign in again whether or not the removal succeeds, so a removal error must
+// not replace the rejection the caller acts on. Callers of the refreshing token methods also drop returned errors, so
+// the error would never reach the user anyway. Instead, the outcome is recorded in telemetry and surfaced as a warning
+// either way. After a successful removal, the next request goes out unauthenticated and may fail in a way that does not
+// point at the lost credential. After a failed removal, the rejected credential keeps being presented without the user
+// knowing why.
+func (c *AuthConfig) removeRejectedCredential(hostname, username string, secure bool, attempt *refreshAttempt) {
+	err := c.removeCredentialForUser(hostname, username, secure)
+	if err == nil {
+		attempt.outcome = refreshOutcomeRejectedRemoved
+		c.addWarning(fmt.Sprintf(
+			"The refresh token of account %s on %s was rejected, so gh removed the stored credential. "+
+				"Run `gh auth login -h %s` to sign in again.",
+			username, hostname, hostname))
+		return
+	}
+	attempt.outcome = refreshOutcomeRejectedRemoveFailed
+	attempt.storageError = refreshStorageErrorKind(err)
+	c.addWarning(fmt.Sprintf(
+		"The refresh token of account %s on %s was rejected, and gh could not remove the stored credential: %v. "+
+			"Run `gh auth login -h %s` to sign in again. If gh is running in a sandbox, it may not be allowed to "+
+			"modify the system keyring or gh's configuration directory; run the command outside of it.",
+		username, hostname, err, hostname))
 }
 
 // removeCredentialForUser deletes every stored credential record for the user on the host, covering both the
@@ -526,12 +774,61 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 // switches accounts nor removes the host; the caller is responsible for whatever locking the write requires (it is
 // called under the refresh lock). Each delete is best effort so a missing record or unavailable keyring does not stop
 // the others.
-func (c *AuthConfig) removeCredentialForUser(hostname, username string) error {
-	_ = keyring.Delete(refreshableServiceName(hostname), username)
-	_ = keyring.Delete(keyringServiceName(hostname), username)
+//
+// Only the store that held the credential, as told by secure, is checked. The keyring delete errors are otherwise
+// meaningless: a missing record or an unavailable keyring fails the delete although nothing is stored, and a hung
+// keyring times out for a plaintext user whose credential was never there. For a keyring credential the delete error
+// is trusted, since the credential was just read from that keyring, so any error other than a missing record means the
+// credential survived. A successful delete is verified by re-reading, because a dismissed Secret Service prompt reports
+// success although nothing was deleted.
+func (c *AuthConfig) removeCredentialForUser(hostname, username string, secure bool) error {
+	refreshableErr := keyringDelete(refreshableServiceName(hostname), username)
+	_ = keyringDelete(keyringServiceName(hostname), username)
 	_ = c.cfg.Remove(refreshablePath(hostname, username))
 	_ = c.cfg.Remove([]string{hostsKey, hostname, usersKey, username, oauthTokenKey})
-	return ghConfig.Write(c.cfg)
+	if err := ghConfig.Write(c.cfg); err != nil {
+		return err
+	}
+	if !secure || errors.Is(refreshableErr, keyring.ErrNotFound) {
+		return nil
+	}
+	if refreshableErr != nil {
+		return refreshableErr
+	}
+	// Only a missing record confirms the removal; any other read error leaves it unconfirmed.
+	_, err := keyring.Get(refreshableServiceName(hostname), username)
+	if err == nil {
+		return errors.New("the credential remained in the keyring")
+	}
+	if errors.Is(err, keyring.ErrNotFound) {
+		return nil
+	}
+	return fmt.Errorf("could not confirm the credential was removed from the keyring: %w", err)
+}
+
+// checkCredentialStorageWritable reports whether gh can write to the storage that holds the user's credential, so a
+// renewed credential could be stored. It never writes the credential itself, so it can neither alter the stored
+// credential nor race another process storing one. secure tells whether the credential lives in the keyring;
+// otherwise it lives in hosts.yml. The check is best effort: it catches storage that refuses writes outright, such as
+// a read-only file system or a keyring a sandbox denies access to, but a passing check does not guarantee the renewed
+// credential can be stored.
+func checkCredentialStorageWritable(secure bool) error {
+	if secure {
+		// A single entry, shared by all hosts and accounts, is overwritten on every check and deliberately left in
+		// place. Its value is a timestamp so every write changes it. It is never read back, since a concurrent check
+		// may have overwritten it.
+		return keyringSet(writeCheckKeyringService, writeCheckKeyringUser, time.Now().UTC().Format(time.RFC3339Nano))
+	}
+	// The configuration is written in place, so being able to open hosts.yml for writing is what matters. Without
+	// O_TRUNC and with nothing written, the file is left untouched. O_APPEND is avoided because it requests narrower
+	// access than the truncating write that stores the configuration, for example on Windows.
+	f, err := os.OpenFile(filepath.Join(ghConfig.ConfigDir(), "hosts.yml"), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	// Nothing was written, so a close error says nothing about writability.
+	_ = f.Close()
+	return nil
 }
 
 // persistRefreshedCredential writes a renewed refreshable credential back to the storage form it already lived in.
@@ -640,4 +937,45 @@ func refreshableServiceName(hostname string) string {
 func isKeyNotFound(err error) bool {
 	var keyNotFound *ghConfig.KeyNotFoundError
 	return errors.As(err, &keyNotFound)
+}
+
+var (
+	notifySignals = signal.Notify
+	stopSignals   = signal.Stop
+)
+
+// ignoreTerminationSignals ignores SIGINT, SIGTERM and SIGHUP until release is called, so killing gh or closing its
+// terminal in the middle of a token exchange does not discard a renewed credential the server has already committed to
+// by rotating the refresh token. The exchange timeout in internal/authflow and the storage timeouts bound how long that
+// lasts. The first signal prints a notice to notice, unless it is nil. Signals that cannot be caught, such as SIGKILL, are unaffected.
+//
+// SIGPIPE is held too, so writing the notice or anything else to a stderr or stdout whose reader has gone away fails
+// instead of killing gh. Go only does that for unhandled SIGPIPE on those file descriptors.
+//
+// This is deliberately kept simple for now: captured signals are dropped rather than replayed after release, to avoid
+// unexpected behaviour such as exiting halfway through a command, and to avoid breaking deferred actions that may be
+// added in the future.
+func ignoreTerminationSignals(notice io.Writer) (release func()) {
+	ch := make(chan os.Signal, 1)
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	pipeCh := make(chan os.Signal, 1)
+	notifySignals(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	notifySignals(pipeCh, syscall.SIGPIPE)
+	go func() {
+		defer close(stopped)
+		select {
+		case <-ch:
+			if notice != nil {
+				fmt.Fprintln(notice, "! Ignoring interrupts until a token refresh finishes, so the stored credential is not lost.")
+			}
+		case <-done:
+		}
+	}()
+	return func() {
+		stopSignals(ch)
+		stopSignals(pipeCh)
+		close(done)
+		<-stopped
+	}
 }

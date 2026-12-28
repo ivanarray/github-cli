@@ -1,6 +1,7 @@
 package authflow
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -240,6 +241,21 @@ func TestTokenRefresherRefreshAppFailures(t *testing.T) {
 			assert.NotErrorIs(t, err, gh.ErrRefreshTokenInvalid)
 		})
 	}
+}
+
+// gh ignores termination signals during a renewal, so a hung request must end on its own.
+func TestTokenRefresherRefreshAppTimesOut(t *testing.T) {
+	original := refreshExchangeTimeout
+	refreshExchangeTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { refreshExchangeTimeout = original })
+
+	_, path := writeAppKey(t)
+	client := &http.Client{Transport: hangingRoundTripper{}}
+
+	_, err := NewTokenRefresher(client).Refresh("ghapp:123:456:"+path, "github.com")
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, gh.ErrRefreshTokenInvalid)
 }
 
 // A server issuing an app-shaped refresh token would otherwise receive a JWT signed with a local key on the next renewal.

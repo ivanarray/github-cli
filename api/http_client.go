@@ -6,11 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/pkg/auth"
+	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/cli/cli/v2/utils"
 	ghAPI "github.com/cli/go-gh/v2/pkg/api"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
@@ -76,9 +78,7 @@ func NewHTTPClient(opts HTTPClientOptions) (*http.Client, error) {
 	}
 
 	if opts.LogVerboseHTTP || debugEnabled {
-		clientOpts.Log = opts.Log
-		clientOpts.LogColorize = opts.LogColorize
-		clientOpts.LogVerboseHTTP = opts.LogVerboseHTTP
+		setLog(&clientOpts, opts.Log, opts.LogColorize, opts.LogVerboseHTTP)
 	}
 
 	ua := fmt.Sprintf("GitHub CLI %s", opts.AppVersion)
@@ -145,9 +145,7 @@ func NewExternalHTTPClient(opts ExternalHTTPClientOptions) (*http.Client, error)
 	}
 
 	if logVerboseHTTP || debugEnabled {
-		clientOpts.Log = opts.Log
-		clientOpts.LogColorize = opts.LogColorize
-		clientOpts.LogVerboseHTTP = logVerboseHTTP
+		setLog(&clientOpts, opts.Log, opts.LogColorize, logVerboseHTTP)
 	}
 
 	clientOpts.Headers = map[string]string{
@@ -162,10 +160,60 @@ func NewExternalHTTPClient(opts ExternalHTTPClientOptions) (*http.Client, error)
 	return client, nil
 }
 
+// setLog configures the HTTP logger. A verbose log includes response headers and bodies as the server sent them, so
+// its output is sanitized. It isn't colorized, since sanitizing would also neutralize the colors.
+func setLog(clientOpts *ghAPI.ClientOptions, log io.Writer, colorize, verbose bool) {
+	if verbose && log != nil {
+		log = sanitizingWriter{w: log}
+		colorize = false
+	}
+	clientOpts.Log = log
+	clientOpts.LogColorize = colorize
+	clientOpts.LogVerboseHTTP = verbose
+}
+
+// sanitizingWriter neutralizes terminal escape sequences and other control characters written through it.
+type sanitizingWriter struct {
+	w io.Writer
+}
+
+func (s sanitizingWriter) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(s.w, iostreams.NewUntrustedBytes(p).String()); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 func NewCachedHTTPClient(httpClient *http.Client, ttl time.Duration) *http.Client {
 	newClient := *httpClient
 	newClient.Transport = AddCacheTTLHeader(httpClient.Transport, ttl)
 	return &newClient
+}
+
+// NewCachedHTTPClientWithStatuses is like NewCachedHTTPClient, but it also caches responses with the given status
+// codes, such as 403, which are not cached by default.
+func NewCachedHTTPClientWithStatuses(httpClient *http.Client, ttl time.Duration, statuses ...int) *http.Client {
+	newClient := NewCachedHTTPClient(httpClient, ttl)
+	newClient.Transport = addCacheStatusesHeader(newClient.Transport, statuses...)
+	return newClient
+}
+
+func addCacheStatusesHeader(rt http.RoundTripper, statuses ...int) http.RoundTripper {
+	if len(statuses) == 0 {
+		return rt
+	}
+	values := make([]string, len(statuses))
+	for i, status := range statuses {
+		values[i] = strconv.Itoa(status)
+	}
+	value := strings.Join(values, ",")
+	return &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+		// If the header is already set in the request, don't overwrite it.
+		if req.Header.Get(cacheStatuses) == "" {
+			req.Header.Set(cacheStatuses, value)
+		}
+		return rt.RoundTrip(req)
+	}}
 }
 
 // AddCacheTTLHeader adds a header to the request telling the cache that the request

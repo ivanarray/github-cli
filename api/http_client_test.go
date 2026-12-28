@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/pkg/auth"
@@ -500,6 +501,66 @@ func TestHTTPClientSanitizeControlCharactersC1(t *testing.T) {
 	assert.Equal(t, "monalisa¡", issue.Author.Login)
 }
 
+func TestHTTPClientVerboseLogSanitizesTextBody(t *testing.T) {
+	const textBody = "\x1b]0;title\x1b\\\x1b[31mred\x1b[0m"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, textBody)
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name      string
+		newClient func(log io.Writer) (*http.Client, error)
+	}{
+		{
+			name: "GitHub client",
+			newClient: func(log io.Writer) (*http.Client, error) {
+				return NewHTTPClient(HTTPClientOptions{Log: log, LogColorize: true, LogVerboseHTTP: true})
+			},
+		},
+		{
+			name: "external client under GH_DEBUG=api",
+			newClient: func(log io.Writer) (*http.Client, error) {
+				t.Setenv("GH_DEBUG", "api")
+				return NewExternalHTTPClient(ExternalHTTPClientOptions{Log: log, LogColorize: true})
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var log strings.Builder
+			client, err := tt.newClient(&log)
+			require.NoError(t, err)
+
+			res, err := client.Get(ts.URL)
+			require.NoError(t, err)
+			body, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			require.NoError(t, err)
+
+			assert.Equal(t, textBody, string(body))
+			assert.NotContains(t, log.String(), "\x1b")
+			assert.Contains(t, log.String(), "^[]0;title^[\\^[[31mred^[[0m")
+		})
+	}
+}
+
+func TestNewHTTPClientVerboseWithoutLog(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+
+	client, err := NewHTTPClient(HTTPClientOptions{LogVerboseHTTP: true})
+	require.NoError(t, err)
+
+	res, err := client.Get(ts.URL)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, res.StatusCode)
+}
+
 func TestNewHTTPClientTelemetryDisabler(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -663,4 +724,46 @@ func normalizeVerboseLog(t string) string {
 	t = durationRE.ReplaceAllString(t, "* Request took <duration>")
 	t = timezoneRE.ReplaceAllString(t, "> Time-Zone: <timezone>")
 	return t
+}
+
+func TestNewCachedHTTPClientWithStatuses(t *testing.T) {
+	tests := []struct {
+		name         string
+		statuses     []int
+		wantStatuses string
+	}{
+		{
+			name:         "with statuses",
+			statuses:     []int{http.StatusForbidden, http.StatusNotFound},
+			wantStatuses: "403,404",
+		},
+		{
+			name:         "without statuses",
+			wantStatuses: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotHeader http.Header
+			httpClient := &http.Client{Transport: funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+				gotHeader = req.Header
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+			}}}
+
+			client := NewCachedHTTPClientWithStatuses(httpClient, time.Hour, tt.statuses...)
+			res, err := client.Get("https://api.github.com/user")
+			require.NoError(t, err)
+			res.Body.Close()
+
+			assert.Equal(t, "1h0m0s", gotHeader.Get("X-GH-CACHE-TTL"))
+			if tt.wantStatuses != "" {
+				assert.Equal(t, tt.wantStatuses, gotHeader.Get("X-GH-CACHE-STATUSES"))
+			} else {
+				// We can't use the Get method because it'll return the same value for both empty and non-existent
+				// headers and we want to make sure the header is actually not present.
+				assert.Empty(t, gotHeader.Values("X-GH-CACHE-STATUSES"))
+			}
+		})
+	}
 }
